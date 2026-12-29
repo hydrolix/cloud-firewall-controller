@@ -35,6 +35,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -133,7 +134,7 @@ func (r *CloudFirewallReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return
 	}
 	klog.Infof("[%s/%s] current nodes: %v", cf.Namespace, cf.Name, nodes)
-	klog.Infof("[%s/%s] added nodes: %v", cf.Namespace, cf.Name, added)
+	klog.Infof("[%s/%s] nodes missing from the status: %v", cf.Namespace, cf.Name, added)
 	klog.Infof("[%s/%s] removed nodes: %v", cf.Namespace, cf.Name, removed)
 
 	// Build the effective ruleset based on defaultRules flag and user-specified rules
@@ -213,6 +214,16 @@ func (r *CloudFirewallReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		klog.Infof("[%s/%s] updated firewall rules id=(%d)", cf.Namespace, cf.Name, firewallID)
 	} else {
 		klog.Infof("[%s/%s] firewall rules are up-to-date id=(%d)", cf.Namespace, cf.Name, firewallID)
+	}
+
+	devices, err := r.lcli.ListFirewallDevices(ctx, firewallID, nil)
+	if err != nil {
+		klog.Infof("[%s/%s] failed to list devices of firewall id=(%d) - %s", cf.Namespace, cf.Name, firewallID, err.Error())
+		return
+	}
+	recorded, added := recordAttachedNodes(nodes, devices, &cf)
+	if len(recorded) != 0 {
+		klog.Infof("[%s/%s] recorded nodes already attached to firewall id=(%d) nodes=(%v)", cf.Namespace, cf.Name, firewallID, recorded)
 	}
 
 	if len(added) != 0 {
@@ -334,19 +345,43 @@ func (r *CloudFirewallReconciler) removeNodes(ctx context.Context, nodes []int, 
 	return
 }
 
-func (r *CloudFirewallReconciler) addNodes(ctx context.Context, nodes []int, firewallID int, cf *alpha1v1.CloudFirewall) (err error) {
+// recordAttachedNodes adds the nodes that are already devices of the firewall to the
+// status list. It returns the nodes that it recorded and the nodes that still have to be
+// attached. The status can miss an attached node, because the status update of the run
+// that attached it can fail.
+func recordAttachedNodes(nodes []int, devices []lgo.FirewallDevice, cf *alpha1v1.CloudFirewall) (recorded []int, missing []int) {
+	for _, node := range nodes {
+		attached := slices.ContainsFunc(devices, func(device lgo.FirewallDevice) bool {
+			return device.Entity.Type == lgo.FirewallDeviceLinode && device.Entity.ID == node
+		})
+		if !attached {
+			missing = append(missing, node)
+		} else if !slices.Contains(cf.Status.Nodes, node) {
+			cf.Status.Nodes = append(cf.Status.Nodes, node)
+			recorded = append(recorded, node)
+		}
+	}
+	return recorded, missing
+}
+
+// addNodes tries to attach every node, so that a failure on one node does not keep the
+// others without a firewall. It returns all failures as one error.
+func (r *CloudFirewallReconciler) addNodes(ctx context.Context, nodes []int, firewallID int, cf *alpha1v1.CloudFirewall) error {
+	var errs []error
 	for _, node := range nodes {
 		opts := lgo.FirewallDeviceCreateOptions{
 			ID:   node,
 			Type: lgo.FirewallDeviceLinode,
 		}
-		if _, err = r.lcli.CreateFirewallDevice(ctx, firewallID, opts); err != nil {
-			err = fmt.Errorf("failed to add device (%d) to firewall (%d)", node, firewallID)
-			return
+		if _, err := r.lcli.CreateFirewallDevice(ctx, firewallID, opts); err != nil {
+			errs = append(errs, fmt.Errorf("failed to add device (%d) to firewall (%d) - %s", node, firewallID, err.Error()))
+			continue
 		}
-		cf.Status.Nodes = append(cf.Status.Nodes, node)
+		if !slices.Contains(cf.Status.Nodes, node) {
+			cf.Status.Nodes = append(cf.Status.Nodes, node)
+		}
 	}
-	return
+	return utilerrors.NewAggregate(errs)
 }
 
 func (r *CloudFirewallReconciler) createFirewall(ctx context.Context, nodes []int, cf *alpha1v1.CloudFirewall, rs lgo.FirewallRuleSet) (err error) {
